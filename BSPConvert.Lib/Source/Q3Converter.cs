@@ -200,6 +200,7 @@ namespace BSPConvert.Lib
 			ConvertSkyboxSwappers();
 			if (options.q3.lavaTriggers)
 				ConvertLavaTriggers();
+			builder.AddDisplacementPhysicsWithoutHulls();
 			logger.Log($"Converted {sourceBsp.Faces.Count} faces and {sourceBsp.Brushes.Count} brushes");
 
 			progress.Stage("Converting lightmaps", shares.lightmaps);

@@ -41,6 +41,47 @@ namespace BSPConvert.Lib
 			Bsp = new BSP(mapName + ".bsp", mapType);
 		}
 
+		// Without this lump the engine builds a vphysics hull per displacement at load (minutes on patch-heavy maps)
+		public void AddDisplacementPhysicsWithoutHulls()
+		{
+			const int physDispLumpIndex = 28;
+			var count = Bsp.Displacements.Count;
+			if (count == 0)
+				return;
+
+			// Version 0 stores 16-bit sizes, version 2 32-bit ones
+			var sizeBytes = OldBSP ? 2 : 4;
+			if (OldBSP && count > ushort.MaxValue)
+				return;
+
+			var data = new byte[sizeBytes * (count + 1)];
+			if (OldBSP)
+				BitConverter.TryWriteBytes(data.AsSpan(0, 2), (ushort)count);
+			else
+				BitConverter.TryWriteBytes(data.AsSpan(0, 4), count);
+
+			data.AsSpan(sizeBytes).Fill(0xFF);
+
+			Bsp.Lumps[physDispLumpIndex] = new RawLump(Bsp, data);
+			SetLumpVersion(physDispLumpIndex, OldBSP ? 0 : 2);
+		}
+
+		private class RawLump : ILump
+		{
+			private readonly byte[] data;
+
+			public RawLump(BSP bsp, byte[] data)
+			{
+				Bsp = bsp;
+				this.data = data;
+			}
+
+			public BSP Bsp { get; set; }
+			public LumpInfo LumpInfo { get; set; }
+			public int Length => data.Length;
+			public byte[] GetBytes() => data;
+		}
+
 		public void SetLumpVersion(int lumpIndex, int lumpVersion)
 		{
 			var lumpInfo = Bsp[lumpIndex];
