@@ -578,6 +578,30 @@ namespace BSPConvert.Lib
 		// node + model. Lets one brush model (one trigger entity) span several disjoint boxes.
 		public int AddBrushModel(int firstLeafBrush, int numLeafBrushes, Vector3 mins, Vector3 maxs)
 		{
+			var modelData = new byte[Model.GetStructLength(Bsp.MapType)];
+			var model = new Model(modelData, Bsp.Models);
+			model.HeadNodeIndex = AddOrphanHeadNode(firstLeafBrush, numLeafBrushes, mins, maxs);
+			model.Minimums = mins;
+			model.Maximums = maxs;
+			model.Origin = new Vector3(0f, 0f, 0f);
+			model.FirstFaceIndex = 0;
+			model.NumFaces = 0;
+			Bsp.Models.Add(model);
+
+			var modelIndex = Bsp.Models.Count - 1;
+
+			var brushIndices = new int[numLeafBrushes];
+			for (var i = 0; i < numLeafBrushes; i++)
+				brushIndices[i] = (int)Bsp.LeafBrushes[firstLeafBrush + i];
+
+			SetModelBrushes(modelIndex, brushIndices);
+
+			return modelIndex;
+		}
+
+		// Adds a leaf outside the world tree holding the given leaf brushes, under a degenerate node; returns the node index
+		public int AddOrphanHeadNode(int firstLeafBrush, int numLeafBrushes, Vector3 mins, Vector3 maxs)
+		{
 			var leafData = new byte[Leaf.GetStructLength(Bsp.MapType)];
 			var leaf = new Leaf(leafData, Bsp.Leaves);
 			leaf.Minimums = mins;
@@ -598,25 +622,7 @@ namespace BSPConvert.Lib
 			node.Child2Index = -leafIndex - 1;
 			Bsp.Nodes.Add(node);
 
-			var modelData = new byte[Model.GetStructLength(Bsp.MapType)];
-			var model = new Model(modelData, Bsp.Models);
-			model.HeadNodeIndex = Bsp.Nodes.Count - 1;
-			model.Minimums = mins;
-			model.Maximums = maxs;
-			model.Origin = new Vector3(0f, 0f, 0f);
-			model.FirstFaceIndex = 0;
-			model.NumFaces = 0;
-			Bsp.Models.Add(model);
-
-			var modelIndex = Bsp.Models.Count - 1;
-
-			var brushIndices = new int[numLeafBrushes];
-			for (var i = 0; i < numLeafBrushes; i++)
-				brushIndices[i] = (int)Bsp.LeafBrushes[firstLeafBrush + i];
-
-			SetModelBrushes(modelIndex, brushIndices);
-
-			return modelIndex;
+			return Bsp.Nodes.Count - 1;
 		}
 
 		// Computes an AABB enclosing the convex brush defined by its outward-facing side planes, by intersecting

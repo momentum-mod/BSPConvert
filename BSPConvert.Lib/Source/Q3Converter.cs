@@ -870,19 +870,6 @@ namespace BSPConvert.Lib
 				var data = new byte[Model.GetStructLength(sourceBsp.MapType)];
 				var sModel = new Model(data, sourceBsp.Models);
 
-				if (i == 0)
-					sModel.HeadNodeIndex = 0;
-				else
-				{
-					if (!TryCreateHeadNode(qModel.FirstBrushIndex, out var nodeIndex))
-					{
-						logger.Log($"Warning: Couldn't convert brush model *{i}");
-						continue;
-					}
-
-					sModel.HeadNodeIndex = nodeIndex;
-				}
-
 				var mins = qModel.Minimums;
 				var maxs = qModel.Maximums;
 				var minExtents = options.oldBSP ? -16384 : -65536;
@@ -927,6 +914,23 @@ namespace BSPConvert.Lib
 				{
 					sModel.FirstFaceIndex = qModel.FirstFaceIndex;
 					sModel.NumFaces = qModel.NumFaces;
+				}
+
+				if (i == 0)
+					sModel.HeadNodeIndex = 0;
+				else if (TryCreateHeadNode(qModel.FirstBrushIndex, out var nodeIndex))
+					sModel.HeadNodeIndex = nodeIndex;
+				else
+				{
+					// Patch-only models have no brush in a leaf; skipping one would shift every later "*N" model reference
+					var firstLeafBrush = sourceBsp.LeafBrushes.Count;
+					for (var b = 0; b < qModel.NumBrushes; b++)
+						sourceBsp.LeafBrushes.Add(qModel.FirstBrushIndex + b);
+
+					sModel.HeadNodeIndex = builder.AddOrphanHeadNode(firstLeafBrush, qModel.NumBrushes, mins, maxs);
+					var node = sourceBsp.Nodes[sModel.HeadNodeIndex];
+					node.FirstFaceIndex = sModel.FirstFaceIndex;
+					node.NumFaceIndices = sModel.NumFaces;
 				}
 
 				// Q3 brushes are converted 1:1 (see ConvertBrushes), so the model's brush range carries over as is
