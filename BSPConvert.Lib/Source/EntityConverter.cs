@@ -1129,11 +1129,18 @@ namespace BSPConvert.Lib
 				RemoveAmmoOnOutput(entity, "SetBfgRockets", output, delay);
 				RemoveWeaponOnOutput(entity, "weapon_momentum_df_shotgun", output, delay);
 				RemoveAmmoOnOutput(entity, "SetShells", output, delay);
-			}
-			if (spawnflags.HasFlag(TargetInitFlags.RemoveMachineGun))
-			{
-				RemoveWeaponOnOutput(entity, "weapon_momentum_df_machinegun", output, delay);
-				RemoveAmmoOnOutput(entity, "SetBullets", output, delay);
+
+				if (spawnflags.HasFlag(TargetInitFlags.RemoveMachineGun))
+				{
+					RemoveWeaponOnOutput(entity, "weapon_momentum_df_machinegun", output, delay);
+					RemoveAmmoOnOutput(entity, "SetBullets", output, delay);
+				}
+				else
+				{
+					// Back to the spawn loadout, which has the machine gun with unlimited (-1) bullets
+					GiveMomentumWeaponOnOutput(entity, "weapon_momentum_df_machinegun", output, delay);
+					SetAmmoOnOutput(entity, "SetBullets", "-1", output, delay);
+				}
 			}
 		}
 
@@ -1156,12 +1163,17 @@ namespace BSPConvert.Lib
 
 		private void RemoveAmmoOnOutput(Entity entity, string ammoName, string output, float delay)
 		{
+			SetAmmoOnOutput(entity, ammoName, "0", output, delay);
+		}
+
+		private static void SetAmmoOnOutput(Entity entity, string ammoName, string amount, string output, float delay)
+		{
 			var connection = new Entity.EntityConnection()
 			{
 				name = output,
 				target = "!player",
 				action = ammoName,
-				param = "0",
+				param = amount,
 				delay = delay,
 				fireOnce = -1
 			};
@@ -1358,6 +1370,12 @@ namespace BSPConvert.Lib
 				return;
 
 			// TODO: Support weapon count
+			GiveMomentumWeaponOnOutput(entity, weaponName, output, delay);
+			GiveWeaponAmmoOnOutput(entity, weaponEnt, output, delay);
+		}
+
+		private static void GiveMomentumWeaponOnOutput(Entity entity, string weaponName, string output, float delay)
+		{
 			var connection = new Entity.EntityConnection()
 			{
 				name = output,
@@ -1369,8 +1387,6 @@ namespace BSPConvert.Lib
 			};
 			entity.connections.Add(connection);
 			entity.connections.RemoveAll(c => c.action == "RemoveWeapon" && c.param == weaponName); // Remove any instances where the weapon being given is also being removed
-
-			GiveWeaponAmmoOnOutput(entity, weaponEnt, output, delay);
 		}
 
 		private void GiveWeaponAmmoOnOutput(Entity entity, Entity weaponEnt, string output, float delay)

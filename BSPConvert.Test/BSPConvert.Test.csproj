@@ -23,6 +23,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\BSPConvert.Lib\BSPConvert.Lib.csproj" />
+    <Reference Include="libBSP">
+      <HintPath>..\BSPConvert.Lib\Dependencies\libBSP.dll</HintPath>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>
