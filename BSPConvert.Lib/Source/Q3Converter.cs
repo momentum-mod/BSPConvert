@@ -20,7 +20,8 @@ namespace BSPConvert.Lib
 	{
 		public bool noToolDisplacements;
 		public bool patchesAsPrimitives;
-		private int displacementPower;
+		private int displacementPower = 2;
+		// The lowest power of patch displacements; see Q3Converter.ComputePatchPowers
 		public int DisplacementPower
 		{
 			get { return displacementPower; }
@@ -83,6 +84,7 @@ namespace BSPConvert.Lib
 		private Dictionary<int, int[]> splitFaceDict = new Dictionary<int, int[]>(); // Maps the original face index to the new face indices split by triangles
 		private Dictionary<int, Texture> fogBrushSideTexture = new Dictionary<int, Texture>(); // Maps a fog brush's side index to the brush's fog texture, so every side carries the fog material
 		private HashSet<int> brushModelPatchFaces = new HashSet<int>(); // Converted without collision (see MarkBrushModelPatchFaces)
+		private Dictionary<int, int> patchPowers = new Dictionary<int, int>(); // Q3 patch face index -> displacement power of its sub-patches (see ComputePatchPowers)
 		private Dictionary<int, VertexLitLightmap> vertexLitLightmaps = new Dictionary<int, VertexLitLightmap>(); // Q3 face index -> lightmap baked from its vertex colors (see BakeVertexLitLightmaps)
 		private SkyboxSwapPlan? skyboxSwapPlan; // Multi-skybox swap regions for the current map (see ConvertSkyboxSwappers)
 
@@ -117,6 +119,7 @@ namespace BSPConvert.Lib
 		// vbsp's MAXEDGES; the engine drops decals on faces over 48 verts
 		private const int MAX_FACE_EDGES = 32;
 		private const string invisibleDisplacementTexture = "tools/toolsinvisibledisplacement";
+		private const int MAX_DISP_POWER = 4;
 
 		// Quake 3 base game content (pak0.pk3 extracted by the user), used for assets maps reference without bundling
 		private static readonly string q3ContentDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Q3Content");
@@ -156,6 +159,7 @@ namespace BSPConvert.Lib
 			ScaleQuakeBsp(options.scale);
 
 			MarkBrushModelPatchFaces();
+			ComputePatchPowers();
 			ReplaceToolTextures();
 			PrepareAssets();
 			CreatePakFile();
@@ -225,6 +229,7 @@ namespace BSPConvert.Lib
 			fogBrushSideTexture.Clear();
 			invisibleDispTexDataByFlags.Clear();
 			brushModelPatchFaces.Clear();
+			patchPowers.Clear();
 			vertexLitLightmaps.Clear();
 		}
 
@@ -1757,32 +1762,417 @@ namespace BSPConvert.Lib
 			}
 		}
 
+		// A visible primitive face (per-vertex UVs, which displacements can't do) plus invisible collision
+		// displacements. skipCollision omits the displacements (see MarkBrushModelPatchFaces).
 		private void ConvertPatchAsPrimitive(int faceIndex, bool skipCollision = false)
 		{
 			var qFace = quakeBsp.Faces[faceIndex];
+			var subPatchesX = ((int)qFace.PatchSize.X - 1) / 2;
+			var subPatchesY = ((int)qFace.PatchSize.Y - 1) / 2;
 
-			// Each sub-patch produces a visible primitive face (which supports the per-vertex UV
-			// mapping that displacements can't) plus an invisible, collision-only displacement face.
-			// skipCollision omits the collision face (used for brush model patches - see MarkBrushModelPatchFaces).
+			// Every face draws with its plane's normal, so environment maps would reflect a whole patch as flat
 			var faceIndices = new List<int>();
-			for (var y = 0; y < qFace.PatchSize.Y - 1; y += 2)
+			if (HasEnvironmentMap(qFace))
 			{
-				for (var x = 0; x < qFace.PatchSize.X - 1; x += 2)
+				for (var y = 0; y < subPatchesY; y++)
 				{
-					var patchStartVertex = qFace.FirstVertexIndex + x + y * (int)qFace.PatchSize.X;
+					for (var x = 0; x < subPatchesX; x++)
+						faceIndices.Add(CreatePatchPrimitiveFace(faceIndex, x, y, 1, 1));
+				}
+			}
+			else
+			{
+				faceIndices.Add(CreatePatchPrimitiveFace(faceIndex, 0, 0, subPatchesX, subPatchesY));
+			}
 
-					faceIndices.Add(CreatePatchFaceAsPrimitive(faceIndex, patchStartVertex));
+			if (!skipCollision)
+				faceIndices.AddRange(CreatePatchCollisionFaces(faceIndex));
 
-					if (skipCollision)
+			splitFaceDict[faceIndex] = faceIndices.ToArray();
+		}
+
+		// Each displacement covers the largest square block of sub-patches it holds; sub-patch grids are an even number
+		// of cells wide, so its cells and diagonals are exactly theirs
+		private List<int> CreatePatchCollisionFaces(int qFaceIndex)
+		{
+			var faceIndices = new List<int>();
+			var qFace = quakeBsp.Faces[qFaceIndex];
+
+			// The primitive pass may already have rewritten tool textures to the (tools/) invisible displacement material
+			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
+				return faceIndices;
+
+			var patchWidth = (int)qFace.PatchSize.X;
+			var subPatchesX = (patchWidth - 1) / 2;
+			var subPatchesY = ((int)qFace.PatchSize.Y - 1) / 2;
+			var power = patchPowers[qFaceIndex];
+			var covered = new bool[subPatchesX, subPatchesY];
+
+			for (var y = 0; y < subPatchesY; y++)
+			{
+				for (var x = 0; x < subPatchesX; x++)
+				{
+					if (covered[x, y])
 						continue;
 
-					var collisionFaceIndex = CreatePatchCollisionFace(faceIndex, patchStartVertex);
-					if (collisionFaceIndex >= 0)
-						faceIndices.Add(collisionFaceIndex);
+					var size = 1 << (MAX_DISP_POWER - power);
+					while (size > 1 && !CanMergeSubPatches(qFace, covered, x, y, size))
+						size /= 2;
+
+					for (var by = y; by < y + size; by++)
+					{
+						for (var bx = x; bx < x + size; bx++)
+							covered[bx, by] = true;
+					}
+
+					faceIndices.Add(CreatePatchCollisionFace(qFaceIndex, x, y, size));
 				}
 			}
 
-			splitFaceDict[faceIndex] = faceIndices.ToArray();
+			return faceIndices;
+		}
+
+		private bool CanMergeSubPatches(Face qFace, bool[,] covered, int x, int y, int size)
+		{
+			if (x + size > covered.GetLength(0) || y + size > covered.GetLength(1))
+				return false;
+
+			for (var by = y; by < y + size; by++)
+			{
+				for (var bx = x; bx < x + size; bx++)
+				{
+					if (covered[bx, by])
+						return false;
+				}
+			}
+
+			// The block's corners become the displacement's base face, which needs a plane
+			var corners = GetSubPatchBlockCorners(qFace, x, y, size, size).Select(v => v.position).ToArray();
+			for (var i = 0; i < 4; i++)
+			{
+				if (Vector3.Distance(corners[i], corners[(i + 1) % 4]) < 1f)
+					return false;
+			}
+
+			return Vector3.Cross(corners[0] - corners[1], corners[0] - corners[2]).Length() > 1f;
+		}
+
+		// Corners of a rectangle of sub-patches, in the order CreatePatchFace winds them
+		private Vertex[] GetSubPatchBlockCorners(Face qFace, int x, int y, int countX, int countY)
+		{
+			var patchWidth = (int)qFace.PatchSize.X;
+			int ControlPoint(int subPatchX, int subPatchY) => qFace.FirstVertexIndex + 2 * subPatchX + 2 * subPatchY * patchWidth;
+
+			return new[]
+			{
+				quakeBsp.Vertices[ControlPoint(x, y)],
+				quakeBsp.Vertices[ControlPoint(x + countX, y)],
+				quakeBsp.Vertices[ControlPoint(x + countX, y + countY)],
+				quakeBsp.Vertices[ControlPoint(x, y + countY)]
+			};
+		}
+
+		private int CreatePatchCollisionFace(int qFaceIndex, int x, int y, int size)
+		{
+			var qFace = quakeBsp.Faces[qFaceIndex];
+			var corners = GetSubPatchBlockCorners(qFace, x, y, size, size);
+			var segments = 1 << patchPowers[qFaceIndex];
+			var power = patchPowers[qFaceIndex] + System.Numerics.BitOperations.Log2((uint)size);
+
+			var sFaceIndex = CreatePatchFace(corners, qFaceIndex, forceInvisible: true);
+
+			var firstVertex = sourceBsp.DisplacementVertices.Count;
+			var (positions, _, _) = EvaluatePatchGrid(qFaceIndex, x, y, size, size, segments);
+			var gridSize = size * segments + 1;
+			for (var row = 0; row < gridSize; row++)
+			{
+				for (var col = 0; col < gridSize; col++)
+				{
+					var widthT = col / (gridSize - 1f);
+					var heightT = row / (gridSize - 1f);
+					var v1 = VectorUtil.LerpDouble(corners[0].position, corners[1].position, widthT);
+					var v2 = VectorUtil.LerpDouble(corners[3].position, corners[2].position, widthT);
+					builder.AddDisplacementVertex(positions[row * gridSize + col] - VectorUtil.LerpDouble(v1, v2, heightT));
+				}
+			}
+
+			var firstTriangle = builder.AddDisplacementTriangles(power);
+			builder.AddDisplacement(sFaceIndex, corners[0].position, firstVertex, firstTriangle, power, GetMinTesselation(qFace));
+
+			return sFaceIndex;
+		}
+
+		// Positions and UVs of a rectangle of sub-patches on a grid of segments cells per sub-patch
+		private (Vector3[] positions, Vector2[] uvs, Vector2[] lightmapUVs) EvaluatePatchGrid(int qFaceIndex, int firstX, int firstY, int countX, int countY, int segments)
+		{
+			var qFace = quakeBsp.Faces[qFaceIndex];
+			var patchWidth = (int)qFace.PatchSize.X;
+			var gridWidth = countX * segments + 1;
+			var gridHeight = countY * segments + 1;
+			var positions = new Vector3[gridWidth * gridHeight];
+			var uvs = new Vector2[positions.Length];
+			var lightmapUVs = new Vector2[positions.Length];
+
+			for (var subY = 0; subY < countY; subY++)
+			{
+				for (var subX = 0; subX < countX; subX++)
+				{
+					var start = qFace.FirstVertexIndex + 2 * (firstX + subX) + 2 * (firstY + subY) * patchWidth;
+					var patch = new BezierPatch(GetPatchControlPoints(start, patchWidth));
+					var uv0ControlPoints = GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv0);
+					var uv1ControlPoints = vertexLitLightmaps.TryGetValue(qFaceIndex, out var vertexLitLightmap) ?
+						GetPatchUVControlPoints(start, patchWidth, i => vertexLitLightmap.Coords[i - qFace.FirstVertexIndex]) :
+						GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv1);
+
+					for (var row = 0; row <= segments; row++)
+					{
+						for (var col = 0; col <= segments; col++)
+						{
+							var t = col / (float)segments;
+							var s = row / (float)segments;
+							var index = (subY * segments + row) * gridWidth + subX * segments + col;
+							positions[index] = patch.GetPoint(t, s);
+							uvs[index] = BezierPatch.GetUV(t, s, uv0ControlPoints);
+							lightmapUVs[index] = BezierPatch.GetUV(t, s, uv1ControlPoints);
+						}
+					}
+				}
+			}
+
+			return (positions, uvs, lightmapUVs);
+		}
+
+		private bool HasEnvironmentMap(Face qFace)
+		{
+			return shaderDict.TryGetValue(qFace.Texture.Name, out var shader) &&
+				shader.stages.Any(x => x.bundles[0].tcGen == TexCoordGen.TCGEN_ENVIRONMENT_MAPPED);
+		}
+
+		// The power that holds every vertex Quake 3's renderer tessellates a patch to, at least the configured minimum.
+		// Patches sharing a sub-patch edge take the larger, so both sample the seam at the same points.
+		private void ComputePatchPowers()
+		{
+			var patchFaces = new List<int>();
+			for (var i = 0; i < quakeBsp.Faces.Count; i++)
+			{
+				if (quakeBsp.Faces[i].Type == FaceType.Patch)
+					patchFaces.Add(i);
+			}
+
+			var group = Enumerable.Range(0, patchFaces.Count).ToArray();
+			int Find(int x)
+			{
+				while (group[x] != x)
+					x = group[x] = group[group[x]];
+				return x;
+			}
+
+			var powers = new int[patchFaces.Count];
+			var edgeOwners = new Dictionary<(long, long, long, long, long, long, long, long, long), int>();
+			for (var p = 0; p < patchFaces.Count; p++)
+			{
+				var qFace = quakeBsp.Faces[patchFaces[p]];
+				var width = (int)qFace.PatchSize.X;
+				var height = (int)qFace.PatchSize.Y;
+				var points = new Vector3[width * height];
+				for (var i = 0; i < points.Length; i++)
+					points[i] = quakeBsp.Vertices[qFace.FirstVertexIndex + i].position;
+
+				powers[p] = Math.Clamp(GetRendererPatchDepth(points, width, height), options.q3.DisplacementPower, MAX_DISP_POWER);
+
+				foreach (var edge in GetSubPatchEdges(points, width, height))
+				{
+					if (edgeOwners.TryGetValue(edge, out var owner))
+						group[Find(p)] = Find(owner);
+					else
+						edgeOwners[edge] = p;
+				}
+			}
+
+			var groupPowers = new Dictionary<int, int>();
+			for (var p = 0; p < patchFaces.Count; p++)
+			{
+				var root = Find(p);
+				groupPowers[root] = Math.Max(groupPowers.GetValueOrDefault(root), powers[p]);
+			}
+
+			for (var p = 0; p < patchFaces.Count; p++)
+				patchPowers[patchFaces[p]] = groupPowers[Find(p)];
+		}
+
+		// Each sub-patch edge's three control points, in a direction-independent order, quantized to 1/16 unit
+		private static IEnumerable<(long, long, long, long, long, long, long, long, long)> GetSubPatchEdges(Vector3[] points, int width, int height)
+		{
+			(long, long, long, long, long, long, long, long, long) Key(int a, int b, int c)
+			{
+				long Q(float v) => (long)Math.Round(v * 16.0);
+				var pa = points[a];
+				var pc = points[c];
+				if ((pa.X, pa.Y, pa.Z).CompareTo((pc.X, pc.Y, pc.Z)) > 0)
+					(a, c) = (c, a);
+				return (Q(points[a].X), Q(points[a].Y), Q(points[a].Z), Q(points[b].X), Q(points[b].Y), Q(points[b].Z), Q(points[c].X), Q(points[c].Y), Q(points[c].Z));
+			}
+
+			for (var y = 0; y < height; y += 2)
+			{
+				for (var x = 0; x + 2 < width; x += 2)
+					yield return Key(y * width + x, y * width + x + 1, y * width + x + 2);
+			}
+
+			for (var x = 0; x < width; x += 2)
+			{
+				for (var y = 0; y + 2 < height; y += 2)
+					yield return Key(y * width + x, (y + 1) * width + x, (y + 2) * width + x);
+			}
+		}
+
+		// The deepest dyadic level ioq3's R_SubdividePatchToGrid (r_subdivisions 4) tessellates any span of this patch
+		// to: 0 drops a flat span's middle column, 1 keeps it, and each split adds one
+		private static int GetRendererPatchDepth(Vector3[] points, int width, int height)
+		{
+			var columns = new List<Vector3[]>();
+			for (var x = 0; x < width; x++)
+				columns.Add(Enumerable.Range(0, height).Select(y => points[y * width + x]).ToArray());
+
+			var depth = SubdividePatchColumns(columns);
+
+			var rows = new List<Vector3[]>();
+			for (var y = 0; y < height; y++)
+				rows.Add(columns.Select(column => column[y]).ToArray());
+
+			return Math.Max(depth, SubdividePatchColumns(rows));
+		}
+
+		// Splits curved spans of quadratic control columns in place, like R_SubdividePatchToGrid, and returns their deepest level
+		private static int SubdividePatchColumns(List<Vector3[]> columns)
+		{
+			const float SUBDIVISIONS = 4f; // r_subdivisions
+			const int MAX_DEPTH = MAX_DISP_POWER + 1;
+
+			var depth = 0;
+			var levels = new List<int>();
+			for (var i = 0; i < columns.Count / 2; i++)
+				levels.Add(1);
+
+			for (var j = 0; j + 2 < columns.Count;)
+			{
+				var span = j / 2;
+				var a = columns[j];
+				var b = columns[j + 1];
+				var c = columns[j + 2];
+
+				var maxLength = 0f;
+				for (var i = 0; i < a.Length; i++)
+				{
+					var mid = (a[i] + b[i] * 2 + c[i]) * 0.25f - a[i];
+					var dir = c[i] - a[i];
+					if (dir.LengthSquared() > 0)
+						dir = Vector3.Normalize(dir);
+					maxLength = Math.Max(maxLength, (mid - dir * Vector3.Dot(mid, dir)).Length());
+				}
+
+				if (maxLength < 0.1f)
+				{
+					depth = Math.Max(depth, levels[span] - 1);
+					j += 2;
+					continue;
+				}
+
+				if (maxLength <= SUBDIVISIONS || levels[span] >= MAX_DEPTH)
+				{
+					depth = Math.Max(depth, levels[span]);
+					j += 2;
+					continue;
+				}
+
+				var prev = new Vector3[a.Length];
+				var next = new Vector3[a.Length];
+				var midPoints = new Vector3[a.Length];
+				for (var i = 0; i < a.Length; i++)
+				{
+					prev[i] = (a[i] + b[i]) * 0.5f;
+					next[i] = (b[i] + c[i]) * 0.5f;
+					midPoints[i] = (prev[i] + next[i]) * 0.5f;
+				}
+
+				columns[j + 1] = prev;
+				columns.Insert(j + 2, midPoints);
+				columns.Insert(j + 3, next);
+				levels[span]++;
+				levels.Insert(span + 1, levels[span]);
+			}
+
+			return depth;
+		}
+
+		// One primitive face for a rectangle of sub-patches, on the same grid and triangle diagonals as their collision
+		// displacements (see CreatePatchCollisionFaces), so what's drawn is what's collided with
+		private int CreatePatchPrimitiveFace(int qFaceIndex, int firstX, int firstY, int countX, int countY)
+		{
+			var qFace = quakeBsp.Faces[qFaceIndex];
+			var patchWidth = (int)qFace.PatchSize.X;
+			var corners = GetSubPatchBlockCorners(qFace, firstX, firstY, countX, countY);
+			var firstCorner = qFace.FirstVertexIndex + 2 * firstX + 2 * firstY * patchWidth;
+
+			var segments = 1 << patchPowers[qFaceIndex];
+			var gridWidth = countX * segments + 1;
+			var gridHeight = countY * segments + 1;
+			var (positions, uvs, lightmapUVs) = EvaluatePatchGrid(qFaceIndex, firstX, firstY, countX, countY, segments);
+
+			// Displacements split cells with an odd column + row along the other diagonal
+			var indices = new int[(gridWidth - 1) * (gridHeight - 1) * 6];
+			var triIndex = 0;
+			var normalSum = Vector3.Zero;
+			for (var row = 0; row < gridHeight - 1; row++)
+			{
+				for (var col = 0; col < gridWidth - 1; col++)
+				{
+					var i0 = col + row * gridWidth;
+					var i1 = i0 + 1;
+					var i2 = i0 + gridWidth;
+					var i3 = i2 + 1;
+
+					int[] cell = (col + row) % 2 == 0 ?
+						new[] { i0, i3, i1, i0, i2, i3 } :
+						new[] { i0, i2, i1, i1, i2, i3 };
+
+					for (var k = 0; k < 6; k += 3)
+					{
+						normalSum -= Vector3.Cross(positions[cell[k + 1]] - positions[cell[k]], positions[cell[k + 2]] - positions[cell[k]]);
+						indices[triIndex++] = cell[k];
+						indices[triIndex++] = cell[k + 1];
+						indices[triIndex++] = cell[k + 2];
+					}
+				}
+			}
+
+			var sFace = builder.AddFace();
+			sFace.DisplacementIndex = -1;
+
+			// Curved prims leave this plane, which turns off the engine's backface cull for the face
+			var normal = normalSum.LengthSquared() > 0 ? Vector3.Normalize(normalSum) : qFace.Normal;
+			var centroid = positions.Aggregate(Vector3.Zero, (sum, x) => sum + x) / positions.Length;
+			sFace.PlaneIndex = builder.AddPlane(normal, Vector3.Dot(centroid, normal));
+
+			var firstSubPatchCorners = new[] { quakeBsp.Vertices[firstCorner], quakeBsp.Vertices[firstCorner + 2], quakeBsp.Vertices[firstCorner + 2 * patchWidth] };
+			(var uAxis, var vAxis) = GetTextureVectorsFromVertices(firstSubPatchCorners[0], firstSubPatchCorners[1], firstSubPatchCorners[2], normal);
+			ReplaceToolTextureWithInvisibleDisplacement(qFace);
+			sFace.TextureInfoIndex = CreateTextureInfo(qFace.Texture, uAxis, vAxis);
+
+			sFace.FirstEdgeIndexIndex = sourceBsp.FaceEdges.Count;
+			sFace.NumEdgeIndices = 4;
+			builder.AddEdge(corners[0], corners[3], qFaceIndex);
+			builder.AddEdge(corners[3], corners[2], qFaceIndex);
+			builder.AddEdge(corners[2], corners[1], qFaceIndex);
+			builder.AddEdge(corners[1], corners[0], qFaceIndex);
+
+			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
+				return sourceBsp.Faces.Count - 1;
+
+			sFace.FirstPrimitive = CreatePrimitive(positions, uvs, lightmapUVs, indices, qFaceIndex);
+			sFace.NumPrimitives = 1;
+
+			return sourceBsp.Faces.Count - 1;
 		}
 
 		// q3map2 keeps patches with a nodraw shader (e.g. textures/common/cushion laid over a floor to stop fall
@@ -1796,50 +2186,7 @@ namespace BSPConvert.Lib
 		// Converts a nodraw patch (see IsNoDrawPatch) to just its invisible collision displacements.
 		private void ConvertPatchAsCollision(int faceIndex)
 		{
-			var qFace = quakeBsp.Faces[faceIndex];
-
-			var faceIndices = new List<int>();
-			for (var y = 0; y < qFace.PatchSize.Y - 1; y += 2)
-			{
-				for (var x = 0; x < qFace.PatchSize.X - 1; x += 2)
-				{
-					var patchStartVertex = qFace.FirstVertexIndex + x + y * (int)qFace.PatchSize.X;
-
-					var collisionFaceIndex = CreatePatchCollisionFace(faceIndex, patchStartVertex);
-					if (collisionFaceIndex >= 0)
-						faceIndices.Add(collisionFaceIndex);
-				}
-			}
-
-			splitFaceDict[faceIndex] = faceIndices.ToArray();
-		}
-
-		// Creates an invisible displacement that matches the patch geometry purely for collision.
-		// Mirrors CreatePatch, but forces the invisible displacement material so it doesn't render
-		// on top of the primitive visual mesh.
-		private int CreatePatchCollisionFace(int qFaceIndex, int patchStartVertex)
-		{
-			var qFace = quakeBsp.Faces[qFaceIndex];
-
-			// Mirror CreatePatchDisplacement's skip rule so we never emit a face that references a
-			// displacement we don't end up creating. Note the primitive pass may already have
-			// rewritten tool textures to the (tools/) invisible displacement material.
-			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
-				return -1;
-
-			var patchWidth = (int)qFace.PatchSize.X;
-			var faceVerts = new Vertex[]
-			{
-				quakeBsp.Vertices[patchStartVertex],
-				quakeBsp.Vertices[patchStartVertex + 2],
-				quakeBsp.Vertices[patchStartVertex + 2 + 2 * patchWidth],
-				quakeBsp.Vertices[patchStartVertex + 2 * patchWidth]
-			};
-
-			var sFaceIndex = CreatePatchFace(faceVerts, qFaceIndex, forceInvisible: true);
-			CreatePatchDisplacement(sFaceIndex, faceVerts, patchWidth, patchStartVertex, qFace);
-
-			return sFaceIndex;
+			splitFaceDict[faceIndex] = CreatePatchCollisionFaces(faceIndex).ToArray();
 		}
 
 		private int CreatePatch(int qFaceIndex, int patchStartVertex)
@@ -1855,7 +2202,7 @@ namespace BSPConvert.Lib
 			};
 
 			var sFaceIndex = CreatePatchFace(faceVerts, qFaceIndex);
-			CreatePatchDisplacement(sFaceIndex, faceVerts, patchWidth, patchStartVertex, qFace);
+			CreatePatchDisplacement(sFaceIndex, faceVerts, patchWidth, patchStartVertex, qFaceIndex);
 
 			return sFaceIndex;
 		}
@@ -1914,12 +2261,13 @@ namespace BSPConvert.Lib
 			}
 		}
 
-		private void CreatePatchDisplacement(int sFaceIndex, Vertex[] faceVerts, int patchWidth, int patchStartVertex, Face qFace)
+		private void CreatePatchDisplacement(int sFaceIndex, Vertex[] faceVerts, int patchWidth, int patchStartVertex, int qFaceIndex)
 		{
+			var qFace = quakeBsp.Faces[qFaceIndex];
 			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
 				return;
 
-			var power = options.q3.DisplacementPower;
+			var power = patchPowers[qFaceIndex];
 
 			var startPosition = quakeBsp.Vertices[patchStartVertex].position;
 			var firstVertex = CreateDisplacementVertices(faceVerts, patchWidth, patchStartVertex, power);
@@ -1990,99 +2338,6 @@ namespace BSPConvert.Lib
 			}
 
 			return controlPoints;
-		}
-
-		private int CreatePatchFaceAsPrimitive(int qFaceIndex, int patchStartVertex)
-		{
-			var qFace = quakeBsp.Faces[qFaceIndex];
-			var patchWidth = (int)qFace.PatchSize.X;
-
-			var faceVerts = new Vertex[]
-			{
-				quakeBsp.Vertices[patchStartVertex],
-				quakeBsp.Vertices[patchStartVertex + 2],
-				quakeBsp.Vertices[patchStartVertex + 2 + 2 * patchWidth],
-				quakeBsp.Vertices[patchStartVertex + 2 * patchWidth]
-			};
-
-			var sFace = builder.AddFace();
-			sFace.DisplacementIndex = -1;
-
-			var e1 = faceVerts[0].position - faceVerts[1].position;
-			var e2 = faceVerts[0].position - faceVerts[2].position;
-			var normal = Vector3.Cross(e1, e2).GetNormalized();
-			var dist = Vector3.Dot(faceVerts[0].position, normal);
-			sFace.PlaneIndex = builder.AddPlane(normal, dist);
-
-			(var uAxis, var vAxis) = GetTextureVectorsFromVertices(faceVerts[0], faceVerts[1], faceVerts[3], normal);
-			ReplaceToolTextureWithInvisibleDisplacement(qFace);
-			sFace.TextureInfoIndex = CreateTextureInfo(qFace.Texture, uAxis, vAxis);
-
-			sFace.FirstEdgeIndexIndex = sourceBsp.FaceEdges.Count;
-			sFace.NumEdgeIndices = 4;
-			builder.AddEdge(faceVerts[0], faceVerts[3], qFaceIndex);
-			builder.AddEdge(faceVerts[3], faceVerts[2], qFaceIndex);
-			builder.AddEdge(faceVerts[2], faceVerts[1], qFaceIndex);
-			builder.AddEdge(faceVerts[1], faceVerts[0], qFaceIndex);
-
-			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
-				return sourceBsp.Faces.Count - 1;
-
-			var power = options.q3.DisplacementPower;
-			var subdiv = (1 << power) + 1;
-
-			var posControlPoints = GetPatchControlPoints(patchStartVertex, patchWidth);
-			var uv0ControlPoints = GetPatchUVControlPoints(patchStartVertex, patchWidth, i => quakeBsp.Vertices[i].uv0);
-			var uv1ControlPoints = vertexLitLightmaps.TryGetValue(qFaceIndex, out var vertexLitLightmap) ?
-				GetPatchUVControlPoints(patchStartVertex, patchWidth, i => vertexLitLightmap.Coords[i - qFace.FirstVertexIndex]) :
-				GetPatchUVControlPoints(patchStartVertex, patchWidth, i => quakeBsp.Vertices[i].uv1);
-
-			var patch = new BezierPatch(posControlPoints);
-			var vertexCount = subdiv * subdiv;
-			var positions = new Vector3[vertexCount];
-			var uvs = new Vector2[vertexCount];
-			var lightmapUVs = new Vector2[vertexCount];
-
-			for (var row = 0; row < subdiv; row++)
-			{
-				for (var col = 0; col < subdiv; col++)
-				{
-					var t = col / (subdiv - 1f);
-					var s = row / (subdiv - 1f);
-					var idx = col + row * subdiv;
-
-					positions[idx] = patch.GetPoint(t, s);
-					uvs[idx] = BezierPatch.GetUV(t, s, uv0ControlPoints);
-					lightmapUVs[idx] = BezierPatch.GetUV(t, s, uv1ControlPoints);
-				}
-			}
-
-			// Two CCW triangles per grid cell (i0=bottom-left, i1=bottom-right, i2=top-left, i3=top-right)
-			var indices = new int[(subdiv - 1) * (subdiv - 1) * 6];
-			var triIdx = 0;
-			for (var row = 0; row < subdiv - 1; row++)
-			{
-				for (var col = 0; col < subdiv - 1; col++)
-				{
-					var i0 = col + row * subdiv;
-					var i1 = (col + 1) + row * subdiv;
-					var i2 = col + (row + 1) * subdiv;
-					var i3 = (col + 1) + (row + 1) * subdiv;
-
-					indices[triIdx++] = i0;
-					indices[triIdx++] = i3;
-					indices[triIdx++] = i1;
-
-					indices[triIdx++] = i0;
-					indices[triIdx++] = i2;
-					indices[triIdx++] = i3;
-				}
-			}
-
-			sFace.FirstPrimitive = CreatePrimitive(positions, uvs, lightmapUVs, indices, qFaceIndex);
-			sFace.NumPrimitives = 1;
-
-			return sourceBsp.Faces.Count - 1;
 		}
 
 		// selector maps a Q3 vertex index to its UV
@@ -2272,7 +2527,7 @@ namespace BSPConvert.Lib
 		}
 
 		// Texture info pointing at the invisible displacement material, used for collision-only
-		// displacement faces (see CreatePatchCollisionFace). physicsFlags carries surface flags
+		// displacement faces (see CreatePatchCollisionFaces). physicsFlags carries surface flags
 		// (e.g. SURF_SLICK) that must survive onto the collision surface even though it never renders.
 		private int CreateInvisibleDisplacementTextureInfo(Vector3 uAxis, Vector3 vAxis, int physicsFlags = 0)
 		{

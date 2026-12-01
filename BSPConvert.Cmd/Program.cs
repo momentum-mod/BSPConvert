@@ -23,7 +23,7 @@ namespace BSPConvert.Cmd
 			[Option("patchdisps", Required = false, HelpText = "Convert patches to displacements instead of primitive meshes (curved collision, no per-vertex UV/lightmap, not entity-attachable).")]
 			public bool PatchesAsDisplacements { get; set; }
 
-			[Option("subdiv", Required = false, Default = 3, HelpText = "Displacement subdivisions [2-4].")]
+			[Option("subdiv", Required = false, Default = 2, HelpText = "Minimum displacement subdivisions [2-4]. Curved patches get more, up to 4, where Quake 3 draws them finer.")]
 			public int DisplacementPower { get; set; }
 
 			[Option("mindmg", Required = false, Default = 50, HelpText = "Minimum damage for trigger_hurt to respawn player.")]
