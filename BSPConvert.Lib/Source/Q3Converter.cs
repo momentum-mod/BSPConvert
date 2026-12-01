@@ -2277,7 +2277,9 @@ namespace BSPConvert.Lib
 		private int CreateInvisibleDisplacementTextureInfo(Vector3 uAxis, Vector3 vAxis, int physicsFlags = 0)
 		{
 			var textureDataIndex = GetInvisibleDisplacementTextureDataIndex(physicsFlags);
-			return builder.AddTextureInfo(uAxis, vAxis, uAxis / 32f, vAxis / 32f, physicsFlags, textureDataIndex);
+			// The engine gives every lit face its own block of lightmap page, drawn or not
+			var flags = physicsFlags | (int)SourceSurfaceFlags.SURF_NOLIGHT;
+			return builder.AddTextureInfo(uAxis, vAxis, uAxis / 32f, vAxis / 32f, flags, textureDataIndex);
 		}
 
 		// The engine ORs surface flags per-texdata, not per-texinfo, and displacements read their
