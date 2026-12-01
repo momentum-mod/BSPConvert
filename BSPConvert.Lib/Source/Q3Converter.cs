@@ -21,7 +21,7 @@ namespace BSPConvert.Lib
 		public bool noToolDisplacements;
 		public bool patchesAsPrimitives;
 		private int displacementPower = 2;
-		// The lowest power of patch displacements; see Q3Converter.ComputePatchPowers
+		// The lowest power of --patchdisps displacements; see Q3Converter.SetDisplacementPatchPowers
 		public int DisplacementPower
 		{
 			get { return displacementPower; }
@@ -84,7 +84,8 @@ namespace BSPConvert.Lib
 		private Dictionary<int, int[]> splitFaceDict = new Dictionary<int, int[]>(); // Maps the original face index to the new face indices split by triangles
 		private Dictionary<int, Texture> fogBrushSideTexture = new Dictionary<int, Texture>(); // Maps a fog brush's side index to the brush's fog texture, so every side carries the fog material
 		private HashSet<int> brushModelPatchFaces = new HashSet<int>(); // Converted without collision (see MarkBrushModelPatchFaces)
-		private Dictionary<int, int> patchPowers = new Dictionary<int, int>(); // Q3 patch face index -> displacement power of its sub-patches (see ComputePatchPowers)
+		private Dictionary<int, int> patchPowers = new Dictionary<int, int>(); // Q3 patch face index -> --patchdisps displacement power of its sub-patches (see SetDisplacementPatchPowers)
+		private Dictionary<int, PatchGrid> patchGrids = new Dictionary<int, PatchGrid>(); // Q3 patch face index -> its primitive and collision grid (see ComputePatchGrids)
 		private Dictionary<int, VertexLitLightmap> vertexLitLightmaps = new Dictionary<int, VertexLitLightmap>(); // Q3 face index -> lightmap baked from its vertex colors (see BakeVertexLitLightmaps)
 		private SkyboxSwapPlan? skyboxSwapPlan; // Multi-skybox swap regions for the current map (see ConvertSkyboxSwappers)
 
@@ -119,7 +120,14 @@ namespace BSPConvert.Lib
 		// vbsp's MAXEDGES; the engine drops decals on faces over 48 verts
 		private const int MAX_FACE_EDGES = 32;
 		private const string invisibleDisplacementTexture = "tools/toolsinvisibledisplacement";
+		private const int MIN_DISP_POWER = 2;
 		private const int MAX_DISP_POWER = 4;
+		private const int MIN_DISP_CELLS = 1 << MIN_DISP_POWER;
+		private const int PATCH_PARAM_SCALE = 64;
+
+		// A patch's grid columns (u) and rows (v) as sorted parameters in 1/PATCH_PARAM_SCALE of a sub-patch
+		private sealed record PatchGrid(List<int> u, List<int> v);
+		private readonly record struct PatchEdge(int patch, bool alongV, int span, bool reversed);
 
 		// Quake 3 base game content (pak0.pk3 extracted by the user), used for assets maps reference without bundling
 		private static readonly string q3ContentDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Q3Content");
@@ -159,7 +167,7 @@ namespace BSPConvert.Lib
 			ScaleQuakeBsp(options.scale);
 
 			MarkBrushModelPatchFaces();
-			ComputePatchPowers();
+			ComputePatchGrids();
 			ReplaceToolTextures();
 			PrepareAssets();
 			CreatePakFile();
@@ -230,6 +238,7 @@ namespace BSPConvert.Lib
 			invisibleDispTexDataByFlags.Clear();
 			brushModelPatchFaces.Clear();
 			patchPowers.Clear();
+			patchGrids.Clear();
 			vertexLitLightmaps.Clear();
 		}
 
@@ -1791,8 +1800,8 @@ namespace BSPConvert.Lib
 			splitFaceDict[faceIndex] = faceIndices.ToArray();
 		}
 
-		// Each displacement covers the largest square block of sub-patches it holds; sub-patch grids are an even number
-		// of cells wide, so its cells and diagonals are exactly theirs
+		// Square displacements tile the patch's grid (see ComputePatchGrids), so their cells and diagonals are exactly
+		// the primitive's
 		private List<int> CreatePatchCollisionFaces(int qFaceIndex)
 		{
 			var faceIndices = new List<int>();
@@ -1802,21 +1811,29 @@ namespace BSPConvert.Lib
 			if (options.q3.noToolDisplacements && qFace.Texture.Name.StartsWith("tools/", StringComparison.OrdinalIgnoreCase))
 				return faceIndices;
 
-			var patchWidth = (int)qFace.PatchSize.X;
-			var subPatchesX = (patchWidth - 1) / 2;
-			var subPatchesY = ((int)qFace.PatchSize.Y - 1) / 2;
-			var power = patchPowers[qFaceIndex];
-			var covered = new bool[subPatchesX, subPatchesY];
+			var grid = patchGrids[qFaceIndex];
+			var (positions, uvs, _) = EvaluatePatchGrid(qFaceIndex, grid.u, grid.v);
+			var gridWidth = grid.u.Count;
+			var covered = new bool[(grid.u.Count - 1) / MIN_DISP_CELLS, (grid.v.Count - 1) / MIN_DISP_CELLS];
 
-			for (var y = 0; y < subPatchesY; y++)
+			Vertex GridVertex(int col, int row) => new Vertex { position = positions[row * gridWidth + col], uv0 = uvs[row * gridWidth + col] };
+			Vertex[] BlockCorners(int x, int y, int size)
 			{
-				for (var x = 0; x < subPatchesX; x++)
+				var col = x * MIN_DISP_CELLS;
+				var row = y * MIN_DISP_CELLS;
+				var cells = size * MIN_DISP_CELLS;
+				return new[] { GridVertex(col, row), GridVertex(col + cells, row), GridVertex(col + cells, row + cells), GridVertex(col, row + cells) };
+			}
+
+			for (var y = 0; y < covered.GetLength(1); y++)
+			{
+				for (var x = 0; x < covered.GetLength(0); x++)
 				{
 					if (covered[x, y])
 						continue;
 
-					var size = 1 << (MAX_DISP_POWER - power);
-					while (size > 1 && !CanMergeSubPatches(qFace, covered, x, y, size))
+					var size = 1 << (MAX_DISP_POWER - MIN_DISP_POWER);
+					while (size > 1 && !(IsUncoveredBlock(covered, x, y, size) && HasBasePlane(BlockCorners(x, y, size))))
 						size /= 2;
 
 					for (var by = y; by < y + size; by++)
@@ -1825,14 +1842,14 @@ namespace BSPConvert.Lib
 							covered[bx, by] = true;
 					}
 
-					faceIndices.Add(CreatePatchCollisionFace(qFaceIndex, x, y, size));
+					faceIndices.Add(CreatePatchCollisionFace(qFaceIndex, BlockCorners(x, y, size), positions, gridWidth, x * MIN_DISP_CELLS, y * MIN_DISP_CELLS, size * MIN_DISP_CELLS));
 				}
 			}
 
 			return faceIndices;
 		}
 
-		private bool CanMergeSubPatches(Face qFace, bool[,] covered, int x, int y, int size)
+		private static bool IsUncoveredBlock(bool[,] covered, int x, int y, int size)
 		{
 			if (x + size > covered.GetLength(0) || y + size > covered.GetLength(1))
 				return false;
@@ -1846,15 +1863,19 @@ namespace BSPConvert.Lib
 				}
 			}
 
-			// The block's corners become the displacement's base face, which needs a plane
-			var corners = GetSubPatchBlockCorners(qFace, x, y, size, size).Select(v => v.position).ToArray();
+			return true;
+		}
+
+		// A displacement's corners become its base face, which needs a plane
+		private static bool HasBasePlane(Vertex[] corners)
+		{
 			for (var i = 0; i < 4; i++)
 			{
-				if (Vector3.Distance(corners[i], corners[(i + 1) % 4]) < 1f)
+				if (Vector3.Distance(corners[i].position, corners[(i + 1) % 4].position) < 1f)
 					return false;
 			}
 
-			return Vector3.Cross(corners[0] - corners[1], corners[0] - corners[2]).Length() > 1f;
+			return Vector3.Cross(corners[0].position - corners[1].position, corners[0].position - corners[2].position).Length() > 1f;
 		}
 
 		// Corners of a rectangle of sub-patches, in the order CreatePatchFace winds them
@@ -1872,27 +1893,24 @@ namespace BSPConvert.Lib
 			};
 		}
 
-		private int CreatePatchCollisionFace(int qFaceIndex, int x, int y, int size)
+		// A displacement over cells x cells of the patch grid from (firstCol, firstRow)
+		private int CreatePatchCollisionFace(int qFaceIndex, Vertex[] corners, Vector3[] positions, int gridWidth, int firstCol, int firstRow, int cells)
 		{
 			var qFace = quakeBsp.Faces[qFaceIndex];
-			var corners = GetSubPatchBlockCorners(qFace, x, y, size, size);
-			var segments = 1 << patchPowers[qFaceIndex];
-			var power = patchPowers[qFaceIndex] + System.Numerics.BitOperations.Log2((uint)size);
+			var power = System.Numerics.BitOperations.Log2((uint)cells);
 
 			var sFaceIndex = CreatePatchFace(corners, qFaceIndex, forceInvisible: true);
 
 			var firstVertex = sourceBsp.DisplacementVertices.Count;
-			var (positions, _, _) = EvaluatePatchGrid(qFaceIndex, x, y, size, size, segments);
-			var gridSize = size * segments + 1;
-			for (var row = 0; row < gridSize; row++)
+			for (var row = 0; row <= cells; row++)
 			{
-				for (var col = 0; col < gridSize; col++)
+				for (var col = 0; col <= cells; col++)
 				{
-					var widthT = col / (gridSize - 1f);
-					var heightT = row / (gridSize - 1f);
+					var widthT = col / (float)cells;
+					var heightT = row / (float)cells;
 					var v1 = VectorUtil.LerpDouble(corners[0].position, corners[1].position, widthT);
 					var v2 = VectorUtil.LerpDouble(corners[3].position, corners[2].position, widthT);
-					builder.AddDisplacementVertex(positions[row * gridSize + col] - VectorUtil.LerpDouble(v1, v2, heightT));
+					builder.AddDisplacementVertex(positions[(firstRow + row) * gridWidth + firstCol + col] - VectorUtil.LerpDouble(v1, v2, heightT));
 				}
 			}
 
@@ -1902,44 +1920,50 @@ namespace BSPConvert.Lib
 			return sFaceIndex;
 		}
 
-		// Positions and UVs of a rectangle of sub-patches on a grid of segments cells per sub-patch
-		private (Vector3[] positions, Vector2[] uvs, Vector2[] lightmapUVs) EvaluatePatchGrid(int qFaceIndex, int firstX, int firstY, int countX, int countY, int segments)
+		// Positions and UVs of the patch at every pair of grid parameters (see PatchGrid), rows of uParams
+		private (Vector3[] positions, Vector2[] uvs, Vector2[] lightmapUVs) EvaluatePatchGrid(int qFaceIndex, IReadOnlyList<int> uParams, IReadOnlyList<int> vParams)
 		{
 			var qFace = quakeBsp.Faces[qFaceIndex];
 			var patchWidth = (int)qFace.PatchSize.X;
-			var gridWidth = countX * segments + 1;
-			var gridHeight = countY * segments + 1;
-			var positions = new Vector3[gridWidth * gridHeight];
+			var subPatchesX = (patchWidth - 1) / 2;
+			var subPatchesY = ((int)qFace.PatchSize.Y - 1) / 2;
+			var hasVertexLitLightmap = vertexLitLightmaps.TryGetValue(qFaceIndex, out var vertexLitLightmap);
+			var positions = new Vector3[uParams.Count * vParams.Count];
 			var uvs = new Vector2[positions.Length];
 			var lightmapUVs = new Vector2[positions.Length];
+			var subPatches = new Dictionary<(int, int), (BezierPatch patch, Vector2[] uv0, Vector2[] uv1)>();
 
-			for (var subY = 0; subY < countY; subY++)
+			for (var row = 0; row < vParams.Count; row++)
 			{
-				for (var subX = 0; subX < countX; subX++)
+				var (subY, s) = SplitPatchParam(vParams[row], subPatchesY);
+				for (var col = 0; col < uParams.Count; col++)
 				{
-					var start = qFace.FirstVertexIndex + 2 * (firstX + subX) + 2 * (firstY + subY) * patchWidth;
-					var patch = new BezierPatch(GetPatchControlPoints(start, patchWidth));
-					var uv0ControlPoints = GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv0);
-					var uv1ControlPoints = vertexLitLightmaps.TryGetValue(qFaceIndex, out var vertexLitLightmap) ?
-						GetPatchUVControlPoints(start, patchWidth, i => vertexLitLightmap.Coords[i - qFace.FirstVertexIndex]) :
-						GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv1);
-
-					for (var row = 0; row <= segments; row++)
+					var (subX, t) = SplitPatchParam(uParams[col], subPatchesX);
+					if (!subPatches.TryGetValue((subX, subY), out var subPatch))
 					{
-						for (var col = 0; col <= segments; col++)
-						{
-							var t = col / (float)segments;
-							var s = row / (float)segments;
-							var index = (subY * segments + row) * gridWidth + subX * segments + col;
-							positions[index] = patch.GetPoint(t, s);
-							uvs[index] = BezierPatch.GetUV(t, s, uv0ControlPoints);
-							lightmapUVs[index] = BezierPatch.GetUV(t, s, uv1ControlPoints);
-						}
+						var start = qFace.FirstVertexIndex + 2 * subX + 2 * subY * patchWidth;
+						subPatch = (new BezierPatch(GetPatchControlPoints(start, patchWidth)),
+							GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv0),
+							hasVertexLitLightmap ?
+								GetPatchUVControlPoints(start, patchWidth, i => vertexLitLightmap.Coords[i - qFace.FirstVertexIndex]) :
+								GetPatchUVControlPoints(start, patchWidth, i => quakeBsp.Vertices[i].uv1));
+						subPatches[(subX, subY)] = subPatch;
 					}
+
+					var index = row * uParams.Count + col;
+					positions[index] = subPatch.patch.GetPoint(t, s);
+					uvs[index] = BezierPatch.GetUV(t, s, subPatch.uv0);
+					lightmapUVs[index] = BezierPatch.GetUV(t, s, subPatch.uv1);
 				}
 			}
 
 			return (positions, uvs, lightmapUVs);
+		}
+
+		private static (int subPatch, float t) SplitPatchParam(int param, int subPatches)
+		{
+			var subPatch = Math.Min(param / PATCH_PARAM_SCALE, subPatches - 1);
+			return (subPatch, (param - subPatch * PATCH_PARAM_SCALE) / (float)PATCH_PARAM_SCALE);
 		}
 
 		private bool HasEnvironmentMap(Face qFace)
@@ -1948,9 +1972,10 @@ namespace BSPConvert.Lib
 				shader.stages.Any(x => x.bundles[0].tcGen == TexCoordGen.TCGEN_ENVIRONMENT_MAPPED);
 		}
 
-		// The power that holds every vertex Quake 3's renderer tessellates a patch to, at least the configured minimum.
-		// Patches sharing a sub-patch edge take the larger, so both sample the seam at the same points.
-		private void ComputePatchPowers()
+		// Each patch's grid is the vertices ioq3's renderer tessellates it to (see GetRendererPatchParams). Patches
+		// sharing a sub-patch edge then sample it at the same points, and each side is padded to a whole number of
+		// the smallest displacements. Also sets the --patchdisps powers.
+		private void ComputePatchGrids()
 		{
 			var patchFaces = new List<int>();
 			for (var i = 0; i < quakeBsp.Faces.Count; i++)
@@ -1959,16 +1984,9 @@ namespace BSPConvert.Lib
 					patchFaces.Add(i);
 			}
 
-			var group = Enumerable.Range(0, patchFaces.Count).ToArray();
-			int Find(int x)
-			{
-				while (group[x] != x)
-					x = group[x] = group[group[x]];
-				return x;
-			}
-
-			var powers = new int[patchFaces.Count];
-			var edgeOwners = new Dictionary<(long, long, long, long, long, long, long, long, long), int>();
+			var grids = new PatchGrid[patchFaces.Count];
+			var depths = new int[patchFaces.Count];
+			var edgeOwners = new Dictionary<(long, long, long, long, long, long, long, long, long), List<PatchEdge>>();
 			for (var p = 0; p < patchFaces.Count; p++)
 			{
 				var qFace = quakeBsp.Faces[patchFaces[p]];
@@ -1978,85 +1996,200 @@ namespace BSPConvert.Lib
 				for (var i = 0; i < points.Length; i++)
 					points[i] = quakeBsp.Vertices[qFace.FirstVertexIndex + i].position;
 
-				powers[p] = Math.Clamp(GetRendererPatchDepth(points, width, height), options.q3.DisplacementPower, MAX_DISP_POWER);
+				var (u, v) = GetRendererPatchParams(points, width, height);
+				grids[p] = new PatchGrid(u, v);
+				depths[p] = Math.Max(GetPatchParamDepth(u), GetPatchParamDepth(v));
 
-				foreach (var edge in GetSubPatchEdges(points, width, height))
+				foreach (var (key, alongV, span, reversed) in GetSubPatchEdges(points, width, height))
 				{
-					if (edgeOwners.TryGetValue(edge, out var owner))
-						group[Find(p)] = Find(owner);
-					else
-						edgeOwners[edge] = p;
+					if (!edgeOwners.TryGetValue(key, out var owners))
+						edgeOwners[key] = owners = new List<PatchEdge>();
+					owners.Add(new PatchEdge(p, alongV, span, reversed));
 				}
 			}
 
-			var groupPowers = new Dictionary<int, int>();
-			for (var p = 0; p < patchFaces.Count; p++)
+			var sharedEdges = edgeOwners.Values.Where(owners => owners.Count > 1).ToList();
+			SetDisplacementPatchPowers(patchFaces, depths, sharedEdges);
+
+			for (var changed = true; changed;)
 			{
-				var root = Find(p);
-				groupPowers[root] = Math.Max(groupPowers.GetValueOrDefault(root), powers[p]);
+				changed = false;
+				foreach (var owners in sharedEdges)
+				{
+					var fractions = owners.SelectMany(edge => GetEdgeFractions(grids[edge.patch], edge)).ToHashSet();
+					foreach (var edge in owners)
+						changed |= AddEdgeFractions(grids[edge.patch], edge, fractions);
+				}
+
+				foreach (var grid in grids)
+					changed |= PadToDisplacementCells(grid.u) | PadToDisplacementCells(grid.v);
 			}
 
 			for (var p = 0; p < patchFaces.Count; p++)
-				patchPowers[patchFaces[p]] = groupPowers[Find(p)];
+				patchGrids[patchFaces[p]] = grids[p];
 		}
 
-		// Each sub-patch edge's three control points, in a direction-independent order, quantized to 1/16 unit
-		private static IEnumerable<(long, long, long, long, long, long, long, long, long)> GetSubPatchEdges(Vector3[] points, int width, int height)
+		// --patchdisps gives every sub-patch of a patch the power of its finest span, at least the configured minimum.
+		// Patches sharing a sub-patch edge take the larger, so both sample the seam at the same points.
+		private void SetDisplacementPatchPowers(List<int> patchFaces, int[] depths, List<List<PatchEdge>> sharedEdges)
 		{
-			(long, long, long, long, long, long, long, long, long) Key(int a, int b, int c)
+			var group = Enumerable.Range(0, patchFaces.Count).ToArray();
+			int Find(int x)
+			{
+				while (group[x] != x)
+					x = group[x] = group[group[x]];
+				return x;
+			}
+
+			foreach (var owners in sharedEdges)
+			{
+				foreach (var edge in owners.Skip(1))
+					group[Find(edge.patch)] = Find(owners[0].patch);
+			}
+
+			var groupDepths = new Dictionary<int, int>();
+			for (var p = 0; p < patchFaces.Count; p++)
+				groupDepths[Find(p)] = Math.Max(groupDepths.GetValueOrDefault(Find(p)), depths[p]);
+
+			for (var p = 0; p < patchFaces.Count; p++)
+				patchPowers[patchFaces[p]] = Math.Clamp(groupDepths[Find(p)], options.q3.DisplacementPower, MAX_DISP_POWER);
+		}
+
+		// The edge's inner grid parameters as fractions of its sub-patch, counted from its canonical end
+		private static IEnumerable<int> GetEdgeFractions(PatchGrid grid, PatchEdge edge)
+		{
+			var parameters = edge.alongV ? grid.v : grid.u;
+			var start = edge.span * PATCH_PARAM_SCALE;
+			return parameters
+				.Where(x => x > start && x < start + PATCH_PARAM_SCALE)
+				.Select(x => edge.reversed ? start + PATCH_PARAM_SCALE - x : x - start);
+		}
+
+		private static bool AddEdgeFractions(PatchGrid grid, PatchEdge edge, IEnumerable<int> fractions)
+		{
+			var parameters = edge.alongV ? grid.v : grid.u;
+			var start = edge.span * PATCH_PARAM_SCALE;
+			var changed = false;
+			foreach (var fraction in fractions)
+			{
+				var param = edge.reversed ? start + PATCH_PARAM_SCALE - fraction : start + fraction;
+				var index = parameters.BinarySearch(param);
+				if (index < 0)
+				{
+					parameters.Insert(~index, param);
+					changed = true;
+				}
+			}
+
+			return changed;
+		}
+
+		// Splits the widest spans until the grid side is a whole number of MIN_DISP_CELLS
+		private static bool PadToDisplacementCells(List<int> parameters)
+		{
+			var changed = false;
+			while ((parameters.Count - 1) % MIN_DISP_CELLS != 0)
+			{
+				var widest = 0;
+				for (var i = 1; i + 1 < parameters.Count; i++)
+				{
+					if (parameters[i + 1] - parameters[i] > parameters[widest + 1] - parameters[widest])
+						widest = i;
+				}
+
+				if (parameters[widest + 1] - parameters[widest] < 2)
+					break;
+
+				parameters.Insert(widest + 1, (parameters[widest] + parameters[widest + 1]) / 2);
+				changed = true;
+			}
+
+			return changed;
+		}
+
+		// The dyadic level of a grid's finest span: 0 for a whole sub-patch, 1 for halves...
+		private static int GetPatchParamDepth(List<int> parameters)
+		{
+			var depth = 0;
+			for (var i = 0; i + 1 < parameters.Count; i++)
+			{
+				var level = 0;
+				while ((PATCH_PARAM_SCALE >> level) > parameters[i + 1] - parameters[i])
+					level++;
+				depth = Math.Max(depth, level);
+			}
+
+			return depth;
+		}
+
+		// Each sub-patch edge's three control points, in a direction-independent order quantized to 1/16 unit, with
+		// the grid side and span it lies on and whether its canonical order runs against the grid
+		private static IEnumerable<((long, long, long, long, long, long, long, long, long) key, bool alongV, int span, bool reversed)> GetSubPatchEdges(Vector3[] points, int width, int height)
+		{
+			((long, long, long, long, long, long, long, long, long), bool)? Key(int a, int b, int c)
 			{
 				long Q(float v) => (long)Math.Round(v * 16.0);
-				var pa = points[a];
-				var pc = points[c];
-				if ((pa.X, pa.Y, pa.Z).CompareTo((pc.X, pc.Y, pc.Z)) > 0)
+				var reversed = (points[a].X, points[a].Y, points[a].Z).CompareTo((points[c].X, points[c].Y, points[c].Z)) > 0;
+				if (reversed)
 					(a, c) = (c, a);
-				return (Q(points[a].X), Q(points[a].Y), Q(points[a].Z), Q(points[b].X), Q(points[b].Y), Q(points[b].Z), Q(points[c].X), Q(points[c].Y), Q(points[c].Z));
+
+				var key = (Q(points[a].X), Q(points[a].Y), Q(points[a].Z), Q(points[b].X), Q(points[b].Y), Q(points[b].Z), Q(points[c].X), Q(points[c].Y), Q(points[c].Z));
+
+				// A collapsed edge is a point many patches can share
+				if ((key.Item1, key.Item2, key.Item3) == (key.Item7, key.Item8, key.Item9) && (key.Item1, key.Item2, key.Item3) == (key.Item4, key.Item5, key.Item6))
+					return null;
+
+				return (key, reversed);
 			}
 
 			for (var y = 0; y < height; y += 2)
 			{
 				for (var x = 0; x + 2 < width; x += 2)
-					yield return Key(y * width + x, y * width + x + 1, y * width + x + 2);
+				{
+					if (Key(y * width + x, y * width + x + 1, y * width + x + 2) is { } edge)
+						yield return (edge.Item1, false, x / 2, edge.Item2);
+				}
 			}
 
 			for (var x = 0; x < width; x += 2)
 			{
 				for (var y = 0; y + 2 < height; y += 2)
-					yield return Key(y * width + x, (y + 1) * width + x, (y + 2) * width + x);
+				{
+					if (Key(y * width + x, (y + 1) * width + x, (y + 2) * width + x) is { } edge)
+						yield return (edge.Item1, true, y / 2, edge.Item2);
+				}
 			}
 		}
 
-		// The deepest dyadic level ioq3's R_SubdividePatchToGrid (r_subdivisions 4) tessellates any span of this patch
-		// to: 0 drops a flat span's middle column, 1 keeps it, and each split adds one
-		private static int GetRendererPatchDepth(Vector3[] points, int width, int height)
+		// The grid parameters of the columns and rows ioq3's R_SubdividePatchToGrid (r_subdivisions 4) tessellates a
+		// patch to, in 1/PATCH_PARAM_SCALE of a sub-patch
+		private static (List<int> u, List<int> v) GetRendererPatchParams(Vector3[] points, int width, int height)
 		{
 			var columns = new List<Vector3[]>();
 			for (var x = 0; x < width; x++)
 				columns.Add(Enumerable.Range(0, height).Select(y => points[y * width + x]).ToArray());
 
-			var depth = SubdividePatchColumns(columns);
+			var u = SubdividePatchColumns(columns);
 
 			var rows = new List<Vector3[]>();
 			for (var y = 0; y < height; y++)
 				rows.Add(columns.Select(column => column[y]).ToArray());
 
-			return Math.Max(depth, SubdividePatchColumns(rows));
+			return (u, SubdividePatchColumns(rows));
 		}
 
-		// Splits curved spans of quadratic control columns in place, like R_SubdividePatchToGrid, and returns their deepest level
-		private static int SubdividePatchColumns(List<Vector3[]> columns)
+		// Splits curved spans of quadratic control columns in place, like R_SubdividePatchToGrid, and returns the
+		// parameters of the columns it keeps: it drops the middle column of a flat span
+		private static List<int> SubdividePatchColumns(List<Vector3[]> columns)
 		{
 			const float SUBDIVISIONS = 4f; // r_subdivisions
-			const int MAX_DEPTH = MAX_DISP_POWER + 1;
+			const int MAX_GRID_SIZE = 65;
 
-			var depth = 0;
-			var levels = new List<int>();
-			for (var i = 0; i < columns.Count / 2; i++)
-				levels.Add(1);
+			var parameters = Enumerable.Range(0, columns.Count).Select(i => i * PATCH_PARAM_SCALE / 2).ToList();
+			var flat = new HashSet<int>();
 
 			for (var j = 0; j + 2 < columns.Count;)
 			{
-				var span = j / 2;
 				var a = columns[j];
 				var b = columns[j + 1];
 				var c = columns[j + 2];
@@ -2073,14 +2206,14 @@ namespace BSPConvert.Lib
 
 				if (maxLength < 0.1f)
 				{
-					depth = Math.Max(depth, levels[span] - 1);
+					flat.Add(parameters[j + 1]);
 					j += 2;
 					continue;
 				}
 
-				if (maxLength <= SUBDIVISIONS || levels[span] >= MAX_DEPTH)
+				// Spans narrower than 4 have no integer quarter points
+				if (columns.Count + 2 > MAX_GRID_SIZE || maxLength <= SUBDIVISIONS || parameters[j + 2] - parameters[j] < 4)
 				{
-					depth = Math.Max(depth, levels[span]);
 					j += 2;
 					continue;
 				}
@@ -2095,14 +2228,18 @@ namespace BSPConvert.Lib
 					midPoints[i] = (prev[i] + next[i]) * 0.5f;
 				}
 
+				var start = parameters[j];
+				var end = parameters[j + 2];
+				var middle = (start + end) / 2;
 				columns[j + 1] = prev;
 				columns.Insert(j + 2, midPoints);
 				columns.Insert(j + 3, next);
-				levels[span]++;
-				levels.Insert(span + 1, levels[span]);
+				parameters[j + 1] = (start + middle) / 2;
+				parameters.Insert(j + 2, middle);
+				parameters.Insert(j + 3, (middle + end) / 2);
 			}
 
-			return depth;
+			return parameters.Where(x => !flat.Contains(x)).ToList();
 		}
 
 		// One primitive face for a rectangle of sub-patches, on the same grid and triangle diagonals as their collision
@@ -2114,12 +2251,16 @@ namespace BSPConvert.Lib
 			var corners = GetSubPatchBlockCorners(qFace, firstX, firstY, countX, countY);
 			var firstCorner = qFace.FirstVertexIndex + 2 * firstX + 2 * firstY * patchWidth;
 
-			var segments = 1 << patchPowers[qFaceIndex];
-			var gridWidth = countX * segments + 1;
-			var gridHeight = countY * segments + 1;
-			var (positions, uvs, lightmapUVs) = EvaluatePatchGrid(qFaceIndex, firstX, firstY, countX, countY, segments);
+			var grid = patchGrids[qFaceIndex];
+			var uParams = GetPatchGridSpan(grid.u, firstX, countX);
+			var vParams = GetPatchGridSpan(grid.v, firstY, countY);
+			var firstCol = grid.u.IndexOf(uParams[0]);
+			var firstRow = grid.v.IndexOf(vParams[0]);
+			var gridWidth = uParams.Count;
+			var gridHeight = vParams.Count;
+			var (positions, uvs, lightmapUVs) = EvaluatePatchGrid(qFaceIndex, uParams, vParams);
 
-			// Displacements split cells with an odd column + row along the other diagonal
+			// Displacements split cells with an odd column + row of the whole patch grid along the other diagonal
 			var indices = new int[(gridWidth - 1) * (gridHeight - 1) * 6];
 			var triIndex = 0;
 			var normalSum = Vector3.Zero;
@@ -2132,7 +2273,7 @@ namespace BSPConvert.Lib
 					var i2 = i0 + gridWidth;
 					var i3 = i2 + 1;
 
-					int[] cell = (col + row) % 2 == 0 ?
+					int[] cell = (firstCol + col + firstRow + row) % 2 == 0 ?
 						new[] { i0, i3, i1, i0, i2, i3 } :
 						new[] { i0, i2, i1, i1, i2, i3 };
 
@@ -2173,6 +2314,11 @@ namespace BSPConvert.Lib
 			sFace.NumPrimitives = 1;
 
 			return sourceBsp.Faces.Count - 1;
+		}
+
+		private static List<int> GetPatchGridSpan(List<int> parameters, int first, int count)
+		{
+			return parameters.Where(x => x >= first * PATCH_PARAM_SCALE && x <= (first + count) * PATCH_PARAM_SCALE).ToList();
 		}
 
 		// q3map2 keeps patches with a nodraw shader (e.g. textures/common/cushion laid over a floor to stop fall
