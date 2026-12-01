@@ -82,7 +82,7 @@ namespace BSPConvert.Lib
 		private Dictionary<int, int> invisibleDispTexDataByFlags = new Dictionary<int, int>(); // Maps a physics surface-flag set to its invisible-displacement texdata variant
 		private Dictionary<int, int[]> splitFaceDict = new Dictionary<int, int[]>(); // Maps the original face index to the new face indices split by triangles
 		private Dictionary<int, Texture> fogBrushSideTexture = new Dictionary<int, Texture>(); // Maps a fog brush's side index to the brush's fog texture, so every side carries the fog material
-		private HashSet<int> triggerPatchFaces = new HashSet<int>(); // Q3 patch faces that belong to trigger entities; converted without collision (see MarkTriggerPatchFaces)
+		private HashSet<int> brushModelPatchFaces = new HashSet<int>(); // Converted without collision (see MarkBrushModelPatchFaces)
 		private Dictionary<int, VertexLitLightmap> vertexLitLightmaps = new Dictionary<int, VertexLitLightmap>(); // Q3 face index -> lightmap baked from its vertex colors (see BakeVertexLitLightmaps)
 		private SkyboxSwapPlan? skyboxSwapPlan; // Multi-skybox swap regions for the current map (see ConvertSkyboxSwappers)
 
@@ -155,7 +155,7 @@ namespace BSPConvert.Lib
 			WarnMissingTextures();
 			ScaleQuakeBsp(options.scale);
 
-			MarkTriggerPatchFaces();
+			MarkBrushModelPatchFaces();
 			ReplaceToolTextures();
 			PrepareAssets();
 			CreatePakFile();
@@ -224,7 +224,7 @@ namespace BSPConvert.Lib
 			splitFaceDict.Clear();
 			fogBrushSideTexture.Clear();
 			invisibleDispTexDataByFlags.Clear();
-			triggerPatchFaces.Clear();
+			brushModelPatchFaces.Clear();
 			vertexLitLightmaps.Clear();
 		}
 
@@ -1698,48 +1698,35 @@ namespace BSPConvert.Lib
 			}
 		}
 
-		// Records the patch faces belonging to trigger entities. A Quake 3 trigger volume can be built from
-		// bezier patches instead of brushes, but a patch has no good Source equivalent: it converts to a
-		// collision displacement, which is solid. That both fails to act as a trigger and blocks movement on
-		// whatever sits beneath it (e.g. a common/slick floor under the trigger - see GetPhysicsSurfaceFlags).
-		// We can't meaningfully convert these, so flag them to be emitted without collision in ConvertPatch.
-		// Must run before ConvertEntities, which rewrites the Q3 trigger classnames.
-		private void MarkTriggerPatchFaces()
+		// Displacements only collide as static world geometry, so a brush model's patches can't keep their collision
+		private void MarkBrushModelPatchFaces()
 		{
-			foreach (var entity in quakeBsp.Entities)
+			for (var m = 1; m < quakeBsp.Models.Count; m++)
 			{
-				if (!entity.ClassName.StartsWith("trigger", StringComparison.OrdinalIgnoreCase))
-					continue;
-
-				var modelNum = entity.ModelNumber;
-				if (modelNum <= 0 || modelNum >= quakeBsp.Models.Count) // Skip worldspawn (0) and non-brush triggers
-					continue;
-
-				var model = quakeBsp.Models[modelNum];
+				var model = quakeBsp.Models[m];
 				for (var f = 0; f < model.NumFaces; f++)
 				{
 					var faceIndex = model.FirstFaceIndex + f;
-					if (faceIndex < 0 || faceIndex >= quakeBsp.Faces.Count)
-						continue;
-
-					if (quakeBsp.Faces[faceIndex].Type == FaceType.Patch)
-						triggerPatchFaces.Add(faceIndex);
+					if (faceIndex >= 0 && faceIndex < quakeBsp.Faces.Count && quakeBsp.Faces[faceIndex].Type == FaceType.Patch)
+						brushModelPatchFaces.Add(faceIndex);
 				}
 			}
 		}
 
 		private void ConvertPatch(int faceIndex)
 		{
-			// Trigger patches can't be solid (they'd block the surface beneath and never fire), so emit them
-			// as render-only primitives with no collision. Trigger entities don't render in Source, so the
-			// leftover invisible faces are harmless - and keeping them preserves the model's face range.
-			if (triggerPatchFaces.Contains(faceIndex))
+			var qFace = quakeBsp.Faces[faceIndex];
+
+			if (brushModelPatchFaces.Contains(faceIndex))
 			{
-				ConvertPatchAsPrimitive(faceIndex, skipCollision: true);
+				// The engine draws nodraw primitives black
+				if (IsNoDrawPatch(qFace))
+					splitFaceDict[faceIndex] = Array.Empty<int>();
+				else
+					ConvertPatchAsPrimitive(faceIndex, skipCollision: true);
 				return;
 			}
 
-			var qFace = quakeBsp.Faces[faceIndex];
 			if (IsNoDrawPatch(qFace))
 			{
 				ConvertPatchAsCollision(faceIndex);
@@ -1776,7 +1763,7 @@ namespace BSPConvert.Lib
 
 			// Each sub-patch produces a visible primitive face (which supports the per-vertex UV
 			// mapping that displacements can't) plus an invisible, collision-only displacement face.
-			// skipCollision omits the collision face (used for trigger patches - see ConvertPatch).
+			// skipCollision omits the collision face (used for brush model patches - see MarkBrushModelPatchFaces).
 			var faceIndices = new List<int>();
 			for (var y = 0; y < qFace.PatchSize.Y - 1; y += 2)
 			{
