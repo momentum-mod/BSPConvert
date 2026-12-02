@@ -285,14 +285,11 @@ namespace BSPConvert.Lib
 					priorityLast.Add(connection);
 			}
 
-			if (priorityFirst.Count == 0 && prioritySecond.Count == 0)
-				return;
-
-			// Clear connections and add them back in order of importance
+			// The engine fires an output's actions last to first
+			var fireOrder = priorityFirst.Concat(prioritySecond).Concat(priorityLast).ToList();
+			fireOrder.Reverse();
 			entity.connections.Clear();
-			entity.connections.AddRange(priorityLast);
-			entity.connections.AddRange(prioritySecond);
-			entity.connections.AddRange(priorityFirst);
+			entity.connections.AddRange(fireOrder);
 		}
 
 		private void ConvertTeleportDestination(Entity entity)
