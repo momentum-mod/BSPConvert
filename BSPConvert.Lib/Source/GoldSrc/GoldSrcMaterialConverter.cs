@@ -476,29 +476,13 @@ namespace BSPConvert.Lib.GoldSrc
 
 		// An infodecal's texture as a Source decal material, the size GoldSrc draws it (a unit per texel). GoldSrc
 		// blends decals over the surface by their alpha before its lightmap lights them, like a lightmapped translucent
-		// decal. A decal from decals.wad whose last palette color isn't the transparent blue is a gradient: that color,
-		// with each texel's palette index as its alpha (LUMP_GRADIENT in Xash). Others are masked like '{' textures.
-		// Neither gets texture gamma.
+		// decal. A decal from decals.wad whose last palette color isn't the transparent blue is a gradient (see
+		// DecodeGradientDecal). Others are masked like '{' textures, without texture gamma.
 		public bool ConvertDecal(string materialName, MipTexture texture, bool fromDecalWad)
 		{
 			var palette = texture.Palette;
 			var isGradient = fromDecalWad && !(palette[255 * 3] == 0 && palette[255 * 3 + 1] == 0 && palette[255 * 3 + 2] == 255);
-			byte[] pixels;
-			if (isGradient)
-			{
-				pixels = new byte[texture.Width * texture.Height * 4];
-				for (var i = 0; i < texture.Pixels.Length; i++)
-				{
-					pixels[i * 4] = palette[255 * 3];
-					pixels[i * 4 + 1] = palette[255 * 3 + 1];
-					pixels[i * 4 + 2] = palette[255 * 3 + 2];
-					pixels[i * 4 + 3] = texture.Pixels[i];
-				}
-			}
-			else
-			{
-				pixels = DecodeRGBA(texture, fromDecalWad || IsAlphaTested(texture.Name));
-			}
+			var pixels = isGradient ? DecodeGradientDecal(texture) : DecodeRGBA(texture, fromDecalWad || IsAlphaTested(texture.Name));
 
 			var basePath = GetBasePath(materialName);
 			if (!VTF.Create(pixels, ImageFormat.RGBA8888, (ushort)texture.Width, (ushort)texture.Height, basePath + ".vtf", vtfOptions))
@@ -519,6 +503,31 @@ namespace BSPConvert.Lib.GoldSrc
 			writtenFiles.Add(basePath + ".vmt");
 
 			return true;
+		}
+
+		// A gradient decal's texels: its last palette color with texture gamma, alpha from each texel's palette index
+		// (TEX_TYPE_ALPHA_GRADIENT), corrected for linear blending (see GetLinearBlendAlpha)
+		public byte[] DecodeGradientDecal(MipTexture texture)
+		{
+			var palette = texture.Palette;
+			var red = TexGammaTable[palette[255 * 3]];
+			var green = TexGammaTable[palette[255 * 3 + 1]];
+			var blue = TexGammaTable[palette[255 * 3 + 2]];
+			var surface = (0.2126f * red + 0.7152f * green + 0.0722f * blue) / 255f;
+			var alphas = new byte[256];
+			for (var index = 0; index < alphas.Length; index++)
+				alphas[index] = (byte)MathF.Round(GetLinearBlendAlpha(surface, index / 255f) * 255f);
+
+			var pixels = new byte[texture.Width * texture.Height * 4];
+			for (var i = 0; i < texture.Pixels.Length; i++)
+			{
+				pixels[i * 4] = red;
+				pixels[i * 4 + 1] = green;
+				pixels[i * 4 + 2] = blue;
+				pixels[i * 4 + 3] = alphas[texture.Pixels[i]];
+			}
+
+			return pixels;
 		}
 
 		// A skybox face from a sky image (TGA or BMP), drawn fullbright like GoldSrc's sky
