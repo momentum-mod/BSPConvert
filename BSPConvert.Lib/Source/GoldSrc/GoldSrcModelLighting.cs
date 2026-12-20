@@ -208,15 +208,12 @@ namespace BSPConvert.Lib.GoldSrc
 		// Samples of the light GoldSrc gives a model entity, where Source samples its leaf's ambient lighting for it:
 		// at its lighting origin, and where its light cache moves that to (see GetLightCacheOrigin), which is what
 		// Source samples at. It weights a leaf's samples by their inverse square distance, so the sample there
-		// outweighs the leaf's others.
+		// outweighs the leaf's others. Models often have solid brushes inside them for collision, so their lighting
+		// origin can be in a solid leaf, which without samples would borrow those of some leaf nearby.
 		private void AddModelSamples(ModelEntity modelEntity, List<List<LeafAmbientLighting>> leafSamples)
 		{
 			var lightingOrigin = modelEntity.LightingOrigin;
-			var gsLeafIndex = FindLeaf(lightingOrigin);
-			if (gsLeafIndex <= 0 || gsLeafIndex >= sourceLeafForGoldSrcLeaf.Length || IsOpaque(gsLeafIndex))
-				return;
-
-			var sourceLeafIndex = sourceLeafForGoldSrcLeaf[gsLeafIndex];
+			var sourceLeafIndex = FindSourceLeaf(lightingOrigin);
 			if (sourceLeafIndex <= 0 || sourceLeafIndex >= leafSamples.Count)
 				return;
 
@@ -225,10 +222,10 @@ namespace BSPConvert.Lib.GoldSrc
 			var size = leaf.Maximums - mins;
 			var (light, lightDirection) = GetLight(modelEntity.Origin, modelEntity.LitFromCeiling);
 
-			var positions = new[] { lightingOrigin, GetLightCacheOrigin(lightingOrigin, gsLeafIndex) };
+			var positions = new[] { lightingOrigin, GetLightCacheOrigin(lightingOrigin, FindLeaf(lightingOrigin)) };
 			foreach (var position in positions.Distinct())
 			{
-				if (FindLeaf(position) != gsLeafIndex)
+				if (FindSourceLeaf(position) != sourceLeafIndex)
 					continue;
 
 				var fraction = Vector3.Clamp(new Vector3(
@@ -523,6 +520,20 @@ namespace BSPConvert.Lib.GoldSrc
 				var node = gs.Nodes[nodeIndex];
 				var plane = gs.Planes[node.planeIndex];
 				nodeIndex = Vector3.Dot(plane.normal, position) - plane.dist >= 0f ? node.child0 : node.child1;
+			}
+
+			return -nodeIndex - 1;
+		}
+
+		// Every solid region is GoldSrc's leaf 0, but has its own Source leaf
+		private int FindSourceLeaf(Vector3 position)
+		{
+			var nodeIndex = worldHeadNode;
+			while (nodeIndex >= 0)
+			{
+				var plane = gs.Planes[gs.Nodes[nodeIndex].planeIndex];
+				var node = sourceBsp.Nodes[nodeIndex];
+				nodeIndex = Vector3.Dot(plane.normal, position) - plane.dist >= 0f ? node.Child1Index : node.Child2Index;
 			}
 
 			return -nodeIndex - 1;
